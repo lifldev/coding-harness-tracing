@@ -26,7 +26,9 @@ Every exported span carries known string attributes `work.client`, `work.repo`,
 `work.branch`, `work.ticket`, `work.pr`, `work.run_id`, `agent.harness`, `agent.role`,
 `agent.host`, `gen_ai.agent.name` and `gen_ai.provider.name`. The same keys except
 `gen_ai.*` merge into OpenInference `metadata`. Ticket precedence is
-`HARNESS_TICKET`, `AUTOLOOP_TICKET_ID`, then the first branch ticket (upper-cased).
+`HARNESS_TICKET`, `AUTOLOOP_TICKET_ID`, the ticket `trk attach` or `trk begin` recorded
+for the checkout (`harness-core trk work which`, such as a bead ID), then the first branch
+ticket (upper-cased).
 `HARNESS_PR` supplies the PR; `HARNESS_RUN_ID` precedes `HARNESS_TRACE_CONTEXT.runId`.
 `HARNESS_AGENT_ROLE` accepts coordinator, worker, reviewer, qa or interactive;
 otherwise Autoloop/trace-context sessions are workers and others interactive.

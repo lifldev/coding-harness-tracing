@@ -4,6 +4,7 @@ import functools
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 from urllib.parse import urlsplit
@@ -53,7 +54,26 @@ def git_context(harness: str, session_id: str, cwd: str) -> dict:
 
     repo = parse_remote(git("remote", "get-url", "origin"))
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
-    return {key: value for key, value in (("work.repo", repo), ("work.branch", branch)) if value}
+    ticket = record_ticket(cwd)
+    facts = (("work.repo", repo), ("work.branch", branch), ("work.ticket", ticket))
+    return {key: value for key, value in facts if value}
+
+
+def record_ticket(cwd: str) -> str:
+    """The ticket `trk attach`/`trk begin` bound to this checkout, such as a bead ID."""
+    exe = shutil.which("harness-core") or os.path.expanduser("~/.local/bin/harness-core")
+    try:
+        result = subprocess.run(
+            [exe, "trk", "work", "which", cwd, "--json"], capture_output=True, text=True, timeout=1, check=True
+        )
+        record = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+        return ""
+    # Local records carry a synthetic per-branch ID, not a tracker ticket.
+    if not isinstance(record, dict) or record.get("tracker") == "local":
+        return ""
+    ticket = record.get("ticket")
+    return ticket if isinstance(ticket, str) else ""
 
 
 def session_context(payload: dict) -> tuple:
@@ -81,7 +101,7 @@ def work_attributes(harness: str, project: str, facts: dict) -> dict:
         run_id = context.get("runId", "") if isinstance(context, dict) else ""
     except (ValueError, TypeError):
         run_id = ""
-    ticket = os.environ.get("HARNESS_TICKET") or os.environ.get("AUTOLOOP_TICKET_ID")
+    ticket = os.environ.get("HARNESS_TICKET") or os.environ.get("AUTOLOOP_TICKET_ID") or facts.get("work.ticket", "")
     if not ticket:
         match = re.search(r"[A-Za-z]{2,10}-\d+", facts.get("work.branch", ""))
         ticket = match.group().upper() if match else ""

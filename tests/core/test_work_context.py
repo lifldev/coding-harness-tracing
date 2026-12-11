@@ -23,6 +23,7 @@ def isolate_work_context(monkeypatch):
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(wc, "_SESSION_CWDS", {})
+    monkeypatch.setattr(wc, "record_ticket", lambda cwd: "")
     monkeypatch.setattr(wc.socket, "gethostname", lambda: "test-host.example.org")
     wc.git_context.cache_clear()
     yield
@@ -55,7 +56,10 @@ def test_unknown_remotes(remote):
 @pytest.fixture
 def config(monkeypatch):
     cfg = {
-        "project_routes": [{"owner": "exampleclient", "project": "client"}, {"owner": "ExampleClient", "project": "later"}],
+        "project_routes": [
+            {"owner": "exampleclient", "project": "client"},
+            {"owner": "ExampleClient", "project": "later"},
+        ],
         "default_project": "personal",
         "harnesses": {
             h: {"target": "phoenix", "endpoint": "http://fixture", "project_name": h} for h in ("claude-code", "codex")
@@ -154,6 +158,47 @@ def test_ticket_precedence(monkeypatch, environment, expected):
     for k, v in environment.items():
         monkeypatch.setenv(k, v)
     assert wc.work_attributes("codex", "personal", {"work.branch": "feature/ab-894/ZZ-9"})["work.ticket"] == expected
+
+
+@pytest.mark.parametrize(
+    "environment, expected",
+    [({}, "lf-ecgb"), ({"AUTOLOOP_TICKET_ID": "AB-2"}, "AB-2"), ({"HARNESS_TICKET": "CD-3"}, "CD-3")],
+)
+def test_work_record_ticket_precedes_branch(monkeypatch, environment, expected):
+    for k, v in environment.items():
+        monkeypatch.setenv(k, v)
+    facts = {"work.branch": "feature/ab-894", "work.ticket": "lf-ecgb"}
+    assert wc.work_attributes("codex", "personal", facts)["work.ticket"] == expected
+
+
+@pytest.mark.parametrize(
+    "outcome, expected",
+    [
+        (SimpleNamespace(stdout=json.dumps({"tracker": "beads", "ticket": "lf-ecgb"})), "lf-ecgb"),
+        (SimpleNamespace(stdout=json.dumps({"tracker": "github", "ticket": "o/r#7"})), "o/r#7"),
+        (SimpleNamespace(stdout=json.dumps({"tracker": "local", "ticket": "local-0a1b2c3d"})), ""),
+        (SimpleNamespace(stdout="not json"), ""),
+        (SimpleNamespace(stdout="[]"), ""),
+        (subprocess.CalledProcessError(1, "harness-core"), ""),
+        (subprocess.TimeoutExpired("harness-core", 1), ""),
+        (OSError("missing"), ""),
+    ],
+)
+def test_record_ticket_reads_the_checkout_work_record(monkeypatch, outcome, expected):
+    monkeypatch.undo()
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        assert kwargs == {"capture_output": True, "text": True, "timeout": 1, "check": True}
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(wc.subprocess, "run", run)
+    monkeypatch.setattr(wc.shutil, "which", lambda name: "/bin/" + name)
+    assert wc.record_ticket("/synthetic/repo") == expected
+    assert calls == [["/bin/harness-core", "trk", "work", "which", "/synthetic/repo", "--json"]]
 
 
 @pytest.mark.parametrize(
