@@ -204,6 +204,13 @@ def test_record_ticket_reads_the_checkout_work_record(monkeypatch, outcome, expe
     assert calls == [["/abs/harness-core", "trk", "work", "which", "/synthetic/repo", "--json"]]
 
 
+def test_record_ticket_never_runs_a_relative_fallback(monkeypatch):
+    monkeypatch.setenv("HOME", ".")
+    monkeypatch.setenv("PATH", "/nonexistent")
+    monkeypatch.setattr(wc.subprocess, "run", lambda *a, **kw: pytest.fail(f"ran {a[0][0]}"))
+    assert record_ticket("/synthetic/repo") == ""
+
+
 def test_record_ticket_is_skipped_on_windows(monkeypatch):
     monkeypatch.setattr(wc.os, "name", "nt")
     monkeypatch.setattr(wc.subprocess, "run", lambda *a, **kw: pytest.fail("no lookup on Windows"))

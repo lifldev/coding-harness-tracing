@@ -66,7 +66,10 @@ def record_ticket(cwd: str) -> str:
     if os.name == "nt":
         return ""
     path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
-    exe = shutil.which("harness-core", path=path) or os.path.expanduser("~/.local/bin/harness-core")
+    fallback = os.path.expanduser("~/.local/bin/harness-core")
+    exe = shutil.which("harness-core", path=path) or (fallback if os.path.isabs(fallback) else "")
+    if not exe:
+        return ""
     try:
         result = subprocess.run(
             [exe, "trk", "work", "which", cwd, "--json"], capture_output=True, text=True, timeout=1, check=True
