@@ -61,7 +61,12 @@ def git_context(harness: str, session_id: str, cwd: str) -> dict:
 
 def record_ticket(cwd: str) -> str:
     """The ticket `trk attach`/`trk begin` bound to this checkout, such as a bead ID."""
-    exe = shutil.which("harness-core") or os.path.expanduser("~/.local/bin/harness-core")
+    # Work records exist only on POSIX hosts. Absolute PATH entries keep a checkout's
+    # own directory from supplying the executable.
+    if os.name == "nt":
+        return ""
+    path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
+    exe = shutil.which("harness-core", path=path) or os.path.expanduser("~/.local/bin/harness-core")
     try:
         result = subprocess.run(
             [exe, "trk", "work", "which", cwd, "--json"], capture_output=True, text=True, timeout=1, check=True

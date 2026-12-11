@@ -2,6 +2,7 @@
 
 import copy
 import json
+import os
 import subprocess
 from types import SimpleNamespace
 
@@ -9,6 +10,8 @@ import pytest
 
 from core import common
 from core import work_context as wc
+
+record_ticket = wc.record_ticket
 
 
 @pytest.fixture(autouse=True)
@@ -185,7 +188,6 @@ def test_work_record_ticket_precedes_branch(monkeypatch, environment, expected):
     ],
 )
 def test_record_ticket_reads_the_checkout_work_record(monkeypatch, outcome, expected):
-    monkeypatch.undo()
     calls = []
 
     def run(command, **kwargs):
@@ -196,9 +198,33 @@ def test_record_ticket_reads_the_checkout_work_record(monkeypatch, outcome, expe
         return outcome
 
     monkeypatch.setattr(wc.subprocess, "run", run)
-    monkeypatch.setattr(wc.shutil, "which", lambda name: "/bin/" + name)
-    assert wc.record_ticket("/synthetic/repo") == expected
-    assert calls == [["/bin/harness-core", "trk", "work", "which", "/synthetic/repo", "--json"]]
+    monkeypatch.setenv("PATH", os.pathsep.join(["relative", "/abs"]))
+    monkeypatch.setattr(wc.shutil, "which", lambda name, path: "/abs/" + name if path == "/abs" else None)
+    assert record_ticket("/synthetic/repo") == expected
+    assert calls == [["/abs/harness-core", "trk", "work", "which", "/synthetic/repo", "--json"]]
+
+
+def test_record_ticket_is_skipped_on_windows(monkeypatch):
+    monkeypatch.setattr(wc.os, "name", "nt")
+    monkeypatch.setattr(wc.subprocess, "run", lambda *a, **kw: pytest.fail("no lookup on Windows"))
+    assert record_ticket("C:\\repo") == ""
+
+
+def test_recorded_bead_reaches_exported_spans(config, monkeypatch):
+    def run(command, **kwargs):
+        if command[0] == "git":
+            return SimpleNamespace(
+                stdout="git@github.com:ExampleClient/app.git\n" if command[3] == "remote" else "main\n"
+            )
+        assert command[1:] == ["trk", "work", "which", "/synthetic/repo", "--json"]
+        return SimpleNamespace(stdout=json.dumps({"tracker": "beads", "ticket": "lf-ecgb"}))
+
+    monkeypatch.setattr(wc.subprocess, "run", run)
+    monkeypatch.setattr(wc, "record_ticket", record_ticket)
+    span = spans_of(wc.enrich_payload(payload(), "client"))[0]
+    attrs = attrs_of(span)
+    assert attrs["work.ticket"] == "lf-ecgb"
+    assert json.loads(attrs["metadata"])["work.ticket"] == "lf-ecgb"
 
 
 @pytest.mark.parametrize(
