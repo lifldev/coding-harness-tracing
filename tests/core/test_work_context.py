@@ -226,14 +226,11 @@ LATER = "2026-02-02T00:00:00+00:00"
         # The next Bead, in the same folder or another, whatever order the store lists them in.
         ([record("lf-b", ME, LATER), record("lf-a", ME)], "lf-b"),
         ([record("lf-a", ME), record("lf-b", ME, LATER, worktree="/synthetic/other")], "lf-b"),
-        # Attached after this session's last edit; nobody has edited for it yet.
-        ([record("lf-a", ME), record("lf-b", createdAt=LATER)], "lf-b"),
-        ([record("lf-a", ME), record("lf-b", createdAt=LATER, worktree="/synthetic/other")], "lf-a"),
-        ([record("lf-a", ME), record("launch-1", createdAt=LATER, orcaSupervisedCoordinator="claude:dm")], "lf-a"),
+        # A record nobody drives may be another session's, also in a folder used before.
+        ([record("lf-a", ME), record("lf-b", createdAt=LATER)], "lf-a"),
         # Finished work keeps its label until the session edits for another ticket.
         ([record("lf-a", ME), record("lf-b", ME, LATER, status="merged", worktree="/synthetic/other")], "lf-b"),
         ([record("lf-a", ME, status="merged"), record("lf-b", ME, LATER, status="merged")], "lf-b"),
-        ([record("lf-a", ME), record("lf-b", createdAt=LATER, status="abandoned")], "lf-a"),
         # Another session's work names nothing here.
         ([record("lf-a", "claude:you", LATER), record("lf-c", "codex:me", LATER)], "lf-folder"),
         ([], "lf-folder"),
@@ -262,9 +259,9 @@ def closed(ticket):
         ([], "lf-b"),
         # The same work under another ticket.
         ([record("lf-b2", ME, LATER)], "lf-b2"),
-        # The session moves on: edits for the earlier Bead again, or attaches the next one.
+        # The session edits for the earlier Bead again.
         ([record("lf-a", ME, "2026-03-03T00:00:00+00:00"), closed("lf-b")], "lf-a"),
-        ([closed("lf-b"), record("lf-c", createdAt="2026-03-03T00:00:00+00:00")], "lf-c"),
+        ([closed("lf-b"), record("lf-c", createdAt="2026-03-03T00:00:00+00:00")], "lf-b"),
     ],
 )
 def test_a_session_keeps_the_bead_it_drove_last_after_its_record_closes(store, then, expected):
@@ -276,13 +273,6 @@ def test_a_session_keeps_the_bead_it_drove_last_after_its_record_closes(store, t
     store.ls = []
     assert record_ticket("claude-code", "you", "/synthetic/repo") == "lf-folder"
     assert record_ticket("codex", "me", "/synthetic/repo") == "lf-folder"
-
-
-def test_a_session_never_keeps_a_bead_it_did_not_drive(store):
-    store.ls = [record("lf-a", ME), record("lf-b", createdAt=LATER)]
-    assert record_ticket("claude-code", "me", "/synthetic/repo") == "lf-b"
-    store.ls[1] = record("lf-b", "claude:you", LATER)
-    assert record_ticket("claude-code", "me", "/synthetic/repo") == "lf-a"
 
 
 @pytest.mark.parametrize("damage", ["not json", "[]", '{"driver": {"since": 7}}', None])
@@ -309,6 +299,27 @@ def test_old_memories_are_removed(store, tmp_path):
 def test_codex_sessions_match_their_own_driver_id(store):
     store.ls = [record("lf-a", "codex:me"), record("lf-b", ME, LATER)]
     assert record_ticket("codex", "me", "/synthetic/repo") == "lf-a"
+
+
+PARENT = "codex:parent"
+
+
+@pytest.mark.parametrize(
+    "records, expected",
+    [
+        # The parent moved on from the folder it started in, and its subagent with it.
+        ([record("lf-a", PARENT), record("lf-b", PARENT, LATER, worktree="/synthetic/other")], "lf-b"),
+        # A subagent that edits under its own ID has its own record.
+        ([record("lf-own", "codex:fixture-session"), record("lf-b", PARENT, LATER)], "lf-own"),
+        ([record("local-1", PARENT, tracker="local")], None),
+        ([], "lf-folder"),
+    ],
+)
+def test_a_codex_subagent_takes_its_parent_s_bead(config, store, records, expected):
+    store.ls = records
+    data = payload()
+    spans_of(data)[0]["attributes"].append({"key": "codex.parent_thread_id", "value": {"stringValue": "parent"}})
+    assert attrs_of(spans_of(wc.enrich_payload(data, "client"))[0]).get("work.ticket") == expected
 
 
 @pytest.mark.parametrize(

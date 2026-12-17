@@ -547,8 +547,8 @@ def resolve_backend(span_dict: dict) -> dict:
     # Resolve project_name (target-aware): framework env var > config > service_name.
     # Env override is framework-scoped so ARIZE_PROJECT_NAME can't shadow a Phoenix
     # project (and vice versa) — see resolve_project_name / issue #74.
-    harness, session_id, cwd = session_context(span_dict)
-    repo = git_context(harness, session_id, cwd).get("work.repo", "")
+    harness, *session = session_context(span_dict)
+    repo = git_context(harness, *session).get("work.repo", "")
     project_name = resolve_project_name(target, harness_cfg, service_name, config=cfg, repo=repo)
 
     if not target:

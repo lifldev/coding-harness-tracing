@@ -46,7 +46,7 @@ def parse_remote(remote: str) -> str:
 
 
 @functools.lru_cache(maxsize=1024)
-def git_context(harness: str, session_id: str, cwd: str) -> dict:
+def git_context(harness: str, session_id: str, cwd: str, parent: str = "") -> dict:
     """Snapshot git facts once per session, including unsuccessful lookups."""
     if not cwd:
         return {}
@@ -61,7 +61,7 @@ def git_context(harness: str, session_id: str, cwd: str) -> dict:
     repo = parse_remote(git("remote", "get-url", "origin"))
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
     facts = {key: value for key, value in (("work.repo", repo), ("work.branch", branch)) if value}
-    ticket = "" if bot_folder(cwd) else record_ticket(harness, session_id, cwd)
+    ticket = "" if bot_folder(cwd) else record_ticket(harness, session_id, cwd, parent)
     if ticket is not None:
         facts["work.ticket"] = ticket
     return facts
@@ -73,11 +73,12 @@ def bot_folder(cwd: str) -> str:
     return cwd[len(bots) :].split("/")[0] if cwd.startswith(bots) else ""
 
 
-def record_ticket(harness: str, session_id: str, cwd: str) -> Optional[str]:
+def record_ticket(harness: str, session_id: str, cwd: str, parent: str = "") -> Optional[str]:
     """The ticket of this session's work record, such as a bead ID.
 
     The record this session drove last comes before the checkout's own record: a session
-    keeps its starting folder when it moves to its next ticket. An empty string means the
+    keeps its starting folder when it moves to its next ticket. A subagent without a record
+    of its own works for its parent's. An empty string means the
     ticket is unknown and must not be guessed; None means no record says anything.
     """
     # Work records exist only on POSIX hosts. Absolute PATH entries keep a checkout's
@@ -95,9 +96,11 @@ def record_ticket(harness: str, session_id: str, cwd: str) -> Optional[str]:
         return json.loads(subprocess.run(command, capture_output=True, text=True, timeout=1, check=True).stdout)
 
     try:
-        record = driven_record(work("ls"), f"{harness.removesuffix('-code')}:{session_id}")
-        if record:
-            return "" if record["tracker"] == "local" else str_or_empty(record["ticket"])
+        records = work("ls")
+        for session in filter(None, (session_id, parent)):
+            record = driven_record(records, f"{harness.removesuffix('-code')}:{session}")
+            if record:
+                return "" if record["tracker"] == "local" else str_or_empty(record["ticket"])
     except OSError:
         return None
     except (subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
@@ -118,7 +121,7 @@ def str_or_empty(value) -> str:
 
 
 def driven_record(records: list, driver: str) -> Optional[dict]:
-    """The record this driver edited for last, or a newer open one waiting in its folder."""
+    """The record this driver edited for last."""
     if not isinstance(records, list):
         raise TypeError("work records must be a list")
     # Closing a record clears its driver. Without a memory of it, the session would take
@@ -130,18 +133,6 @@ def driven_record(records: list, driver: str) -> Optional[dict]:
         return None
     if last not in seen:
         remember(driver, last, seen)
-    # A record gets its driver at the first edit, so the next ticket starts without one.
-    waiting = [
-        r
-        for r in records
-        if not r["driver"]
-        and r["status"] not in ("merged", "abandoned")
-        and not r.get("orcaSupervisedCoordinator")
-        and r["worktree"] == last["worktree"]
-        and r["createdAt"] > last["driver"]["since"]
-    ]
-    if waiting:
-        return max(waiting, key=lambda r: r["createdAt"])
     if last not in mine and any(r["status"] not in ("merged", "abandoned") for r in mine):
         # Its last record closed while an earlier one is open: until the next edit renews
         # `since`, the session may be on either.
@@ -160,14 +151,14 @@ def recall(driver: str) -> list:
     """The record this driver was last seen on, as a list of none or one."""
     try:
         seen = json.loads(memory_file(driver).read_text())
-        fields = [seen["tracker"], seen["ticket"], seen["worktree"], seen["driver"]["since"]]
+        fields = [seen["tracker"], seen["ticket"], seen["driver"]["since"]]
     except (OSError, ValueError, TypeError, KeyError):
         return []
     return [seen] if all(isinstance(f, str) for f in fields) else []
 
 
 def remember(driver: str, record: dict, seen: list) -> None:
-    kept = {k: record[k] for k in ("tracker", "ticket", "worktree")}
+    kept = {k: record[k] for k in ("tracker", "ticket")}
     kept["driver"] = {"since": record["driver"]["since"]}
     if kept in seen:
         return
@@ -188,6 +179,7 @@ def session_context(payload: dict) -> tuple:
     harness = ""
     session_id = ""
     cwd = ""
+    parent = ""
     for resource in payload.get("resourceSpans", []):
         for attr in resource.get("resource", {}).get("attributes", []):
             if attr.get("key") == "service.name":
@@ -197,8 +189,9 @@ def session_context(payload: dict) -> tuple:
                 attrs = {a["key"]: a.get("value", {}).get("stringValue", "") for a in span.get("attributes", [])}
                 session_id = session_id or attrs.get("session.id", "")
                 cwd = cwd or attrs.get("codex.cwd", "")
+                parent = parent or attrs.get("codex.parent_thread_id", "")
     cwd = _SESSION_CWDS.get((harness, session_id), cwd)
-    return harness, session_id, cwd
+    return harness, session_id, cwd, parent
 
 
 def work_attributes(harness: str, project: str, facts: dict, cwd: str = "") -> dict:
@@ -248,8 +241,8 @@ def work_attributes(harness: str, project: str, facts: dict, cwd: str = "") -> d
 
 
 def enrich_payload(payload: dict, project: str) -> dict:
-    harness, session_id, cwd = session_context(payload)
-    context = work_attributes(harness, project, git_context(harness, session_id, cwd), cwd)
+    harness, session_id, cwd, parent = session_context(payload)
+    context = work_attributes(harness, project, git_context(harness, session_id, cwd, parent), cwd)
     metadata_context = {k: v for k, v in context.items() if not k.startswith("gen_ai.")}
 
     def enrich(span: dict) -> dict:
