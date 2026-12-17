@@ -212,6 +212,7 @@ def _send_legacy_single_span(thread_id: str, turn_id: str, input_json: dict) -> 
         "codex.thread_id": thread_id,
         "codex.turn_id": turn_id,
         "codex.notify_fallback": "true",
+        "codex.subagent": "unknown",
         "codex.diagnostics": '["rollout_unavailable"]',
         # No rollout here, so the real model/provider is unknown.
         "llm.system": "codex",

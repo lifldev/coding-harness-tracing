@@ -1,13 +1,19 @@
 """Fail-soft session work context shared by the hook exporters."""
 
 import functools
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import time
+from pathlib import Path
+from typing import Optional
 from urllib.parse import urlsplit
+
+from core import constants
 
 _SESSION_CWDS: dict = {}
 
@@ -40,7 +46,7 @@ def parse_remote(remote: str) -> str:
 
 
 @functools.lru_cache(maxsize=1024)
-def git_context(harness: str, session_id: str, cwd: str) -> dict:
+def git_context(harness: str, session_id: str, cwd: str, subagent: bool = False) -> dict:
     """Snapshot git facts once per session, including unsuccessful lookups."""
     if not cwd:
         return {}
@@ -54,40 +60,126 @@ def git_context(harness: str, session_id: str, cwd: str) -> dict:
 
     repo = parse_remote(git("remote", "get-url", "origin"))
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
-    ticket = record_ticket(cwd)
-    facts = (("work.repo", repo), ("work.branch", branch), ("work.ticket", ticket))
-    return {key: value for key, value in facts if value}
+    facts = {key: value for key, value in (("work.repo", repo), ("work.branch", branch)) if value}
+    ticket = "" if bot_folder(cwd) else record_ticket(harness, session_id, cwd, subagent)
+    if ticket is not None:
+        facts["work.ticket"] = ticket
+    return facts
 
 
-def record_ticket(cwd: str) -> str:
-    """The ticket `trk attach`/`trk begin` bound to this checkout, such as a bead ID."""
+def bot_folder(cwd: str) -> str:
+    """The name of the Orca bot that runs in this folder, if one does."""
+    bots = os.path.join(os.path.expanduser("~"), ".orca", "bots", "")
+    return cwd[len(bots) :].split("/")[0] if cwd.startswith(bots) else ""
+
+
+def record_ticket(harness: str, session_id: str, cwd: str, subagent: bool = False) -> Optional[str]:
+    """The ticket of this session's work record, such as a bead ID.
+
+    The record this session drove last comes before the checkout's own record: a session
+    keeps its starting folder when it moves to its next ticket. A subagent starts in that
+    folder too, so only a record of its own counts. An empty string means the ticket is
+    unknown and must not be guessed; None means no record says anything.
+    """
     # Work records exist only on POSIX hosts. Absolute PATH entries keep a checkout's
     # own directory from supplying the executable.
     if os.name == "nt":
-        return ""
+        return None
     path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
     fallback = os.path.expanduser("~/.local/bin/harness-core")
     exe = shutil.which("harness-core", path=path) or (fallback if os.path.isabs(fallback) else "")
     if not exe:
+        return None
+
+    def work(*args: str):
+        command = [exe, "trk", "work", *args, "--json"]
+        return json.loads(subprocess.run(command, capture_output=True, text=True, timeout=1, check=True).stdout)
+
+    try:
+        record = driven_record(work("ls"), f"{harness.removesuffix('-code')}:{session_id}")
+        if record:
+            return "" if record["tracker"] == "local" else str_or_empty(record["ticket"])
+    except OSError:
+        return None
+    except (subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+        # The checkout's record may belong to this session's earlier ticket.
+        return ""
+    if subagent:
         return ""
     try:
-        result = subprocess.run(
-            [exe, "trk", "work", "which", cwd, "--json"], capture_output=True, text=True, timeout=1, check=True
-        )
-        record = json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
-        return ""
+        record = work("which", cwd)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
     # Local records carry a synthetic per-branch ID, not a tracker ticket.
     if not isinstance(record, dict) or record.get("tracker") == "local":
-        return ""
-    ticket = record.get("ticket")
-    return ticket if isinstance(ticket, str) else ""
+        return None
+    return str_or_empty(record.get("ticket")) or None
+
+
+def str_or_empty(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def driven_record(records: list, driver: str) -> Optional[dict]:
+    """The record this driver edited for last."""
+    if not isinstance(records, list):
+        raise TypeError("work records must be a list")
+    # Closing a record clears its driver. Without a memory of it, the session would take
+    # the ticket before it again.
+    seen = recall(driver)
+    mine = [r for r in records if r["driver"] and r["driver"]["id"] == driver]
+    last = max([*mine, *seen], key=lambda r: r["driver"]["since"], default=None)
+    if not last:
+        return None
+    if last not in seen:
+        remember(driver, last, seen)
+    if last not in mine and any(r["status"] not in ("merged", "abandoned") for r in mine):
+        # Its last record closed while an earlier one is open: until the next edit renews
+        # `since`, the session may be on either.
+        return {**last, "ticket": ""}
+    return last
+
+
+MEMORY_SECONDS = 30 * 24 * 3600
+
+
+def memory_file(driver: str) -> Path:
+    return constants.STATE_BASE_DIR / "work" / f"{hashlib.sha256(driver.encode()).hexdigest()}.json"
+
+
+def recall(driver: str) -> list:
+    """The record this driver was last seen on, as a list of none or one."""
+    try:
+        seen = json.loads(memory_file(driver).read_text())
+        fields = [seen["tracker"], seen["ticket"], seen["driver"]["since"]]
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
+    return [seen] if all(isinstance(f, str) for f in fields) else []
+
+
+def remember(driver: str, record: dict, seen: list) -> None:
+    kept = {k: record[k] for k in ("tracker", "ticket")}
+    kept["driver"] = {"since": record["driver"]["since"]}
+    if kept in seen:
+        return
+    path = memory_file(driver)
+    temporary = path.with_suffix(f".{os.getpid()}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(kept))
+        temporary.replace(path)
+        for old in path.parent.iterdir():
+            if old.stat().st_mtime < time.time() - MEMORY_SECONDS:
+                old.unlink()
+    except OSError:
+        pass
 
 
 def session_context(payload: dict) -> tuple:
     harness = ""
     session_id = ""
     cwd = ""
+    subagent = False
     for resource in payload.get("resourceSpans", []):
         for attr in resource.get("resource", {}).get("attributes", []):
             if attr.get("key") == "service.name":
@@ -97,11 +189,13 @@ def session_context(payload: dict) -> tuple:
                 attrs = {a["key"]: a.get("value", {}).get("stringValue", "") for a in span.get("attributes", [])}
                 session_id = session_id or attrs.get("session.id", "")
                 cwd = cwd or attrs.get("codex.cwd", "")
+                # "unknown" counts: that session may be a subagent.
+                subagent = subagent or "codex.subagent" in attrs
     cwd = _SESSION_CWDS.get((harness, session_id), cwd)
-    return harness, session_id, cwd
+    return harness, session_id, cwd, subagent
 
 
-def work_attributes(harness: str, project: str, facts: dict) -> dict:
+def work_attributes(harness: str, project: str, facts: dict, cwd: str = "") -> dict:
     attrs = {**facts, "work.client": project, "agent.harness": harness}
     trace_context = os.environ.get("HARNESS_TRACE_CONTEXT", "")
     try:
@@ -110,12 +204,25 @@ def work_attributes(harness: str, project: str, facts: dict) -> dict:
     except (ValueError, TypeError):
         run_id = ""
     ticket = os.environ.get("HARNESS_TICKET") or os.environ.get("AUTOLOOP_TICKET_ID") or facts.get("work.ticket", "")
-    if not ticket:
+    if not ticket and "work.ticket" not in facts:
         match = re.search(r"[A-Za-z]{2,10}-\d+", facts.get("work.branch", ""))
         ticket = match.group().upper() if match else ""
     role = os.environ.get("HARNESS_AGENT_ROLE", "")
-    if role not in {"coordinator", "worker", "reviewer", "qa", "interactive"}:
-        role = "worker" if os.environ.get("AUTOLOOP_TICKET_ID") or trace_context else "interactive"
+    if role not in {"coordinator", "day-manager", "firstmate", "worker", "reviewer", "qa", "interactive"}:
+        bot = bot_folder(cwd)
+        if bot == "day-manager":
+            role = bot
+        elif bot.split("-")[-1] == "firstmate":
+            role = "firstmate"
+        elif (
+            os.environ.get("AUTOLOOP_TICKET_ID")
+            or trace_context
+            # Orca passes no environment to a dispatched worker; only its terminal's name tells.
+            or os.environ.get("ORCA_TERMINAL_HANDLE", "").startswith("structworker_")
+        ):
+            role = "worker"
+        else:
+            role = "interactive"
     try:
         host = socket.gethostname().split(".")[0]
     except OSError:
@@ -135,8 +242,8 @@ def work_attributes(harness: str, project: str, facts: dict) -> dict:
 
 
 def enrich_payload(payload: dict, project: str) -> dict:
-    harness, session_id, cwd = session_context(payload)
-    context = work_attributes(harness, project, git_context(harness, session_id, cwd))
+    harness, session_id, cwd, subagent = session_context(payload)
+    context = work_attributes(harness, project, git_context(harness, session_id, cwd, subagent), cwd)
     metadata_context = {k: v for k, v in context.items() if not k.startswith("gen_ai.")}
 
     def enrich(span: dict) -> dict:

@@ -58,6 +58,7 @@ def context(thread_id: str, turn_id: str, turn: dict, find, visited=()) -> tuple
         "openinference.span.kind": "AGENT",
         "session.id": thread_id,
         "subagent.id": thread_id,
+        "codex.subagent": "true",
         "codex.parent_thread_id": parent,
         "codex.parent_turn_id": parent_turn,
         "codex.lineage_source": "session_meta.source.subagent.thread_spawn+turn_attribution",

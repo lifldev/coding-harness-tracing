@@ -352,6 +352,12 @@ def test_nested_child_lineage_and_duplicate_notify(tmp_path, monkeypatch):
     grand_turn = by_id[stable_id("turn:grandchild:gt")]
     assert by_id[grand_turn["parentSpanId"]]["parentSpanId"] == child_turn["spanId"]
     assert sum(attrs(s).get("llm.token_count.total", 0) for s in all_spans) == 15
+    # Every span says it, because a later delivery carries only the changed ones.
+    assert {(attrs(s)["session.id"], attrs(s).get("codex.subagent")) for s in all_spans} == {
+        ("parent", None),
+        ("child", "true"),
+        ("grandchild", "true"),
+    }
     handlers._handle_notify({"type": "agent-turn-complete", "thread-id": "child", "turn-id": "ct"})
     handlers._handle_notify({"type": "agent-turn-complete", "thread-id": "parent", "turn-id": "pt"})
     assert len(sent) == 3
@@ -365,6 +371,21 @@ def test_parent_missing_is_diagnostic_and_never_invented(tmp_path):
     assert not agents
     assert "parent_span_id" not in turn
     assert "parent_turn_unavailable" in turn["diagnostics"]
+
+
+def test_a_subagent_is_marked_without_its_lineage_and_an_unreadable_session_is_unknown(tmp_path, monkeypatch):
+    from tracing.codex.hooks import handlers
+
+    monkeypatch.setattr("tracing.codex.hooks.delivery._STATE_DIR", tmp_path / "receipts")
+    child = write(tmp_path, native_rows("child", "ct", "absent", None), "child")
+    monkeypatch.setattr(handlers, "_find_rollout_file", {"child": child}.get)
+    sent = []
+    monkeypatch.setattr(handlers, "send_span_to_backend", lambda payload: sent.append(payload) or True)
+    for thread, turn, expected in (("child", "ct", "true"), ("child", "lost", "unknown"), ("gone", "t", "unknown")):
+        sent.clear()
+        handlers._handle_notify({"type": "agent-turn-complete", "thread-id": thread, "turn-id": turn})
+        spans = [s for p in sent for s in p["resourceSpans"][0]["scopeSpans"][0]["spans"]]
+        assert spans and {attrs(s).get("codex.subagent") for s in spans} == {expected}
 
 
 def test_background_child_can_finish_after_parent(tmp_path, monkeypatch):

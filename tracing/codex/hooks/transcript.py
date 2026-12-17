@@ -137,6 +137,12 @@ def session_metadata(rows: list) -> dict:
     return next((r["payload"] for r in rows if r.get("type") == "session_meta"), {})
 
 
+def subagent(meta: dict) -> str:
+    """Whether a session is a subagent: "true", "unknown" without metadata, else empty."""
+    source = meta.get("source")
+    return ("true" if isinstance(source, dict) and "subagent" in source else "") if meta else "unknown"
+
+
 def own_rows(rows: list, meta: dict) -> list:
     boundary = meta.get("subagent_history_start_ordinal")
     if count(boundary):
