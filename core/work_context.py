@@ -46,7 +46,7 @@ def parse_remote(remote: str) -> str:
 
 
 @functools.lru_cache(maxsize=1024)
-def git_context(harness: str, session_id: str, cwd: str, parent: str = "") -> dict:
+def git_context(harness: str, session_id: str, cwd: str, subagent: bool = False) -> dict:
     """Snapshot git facts once per session, including unsuccessful lookups."""
     if not cwd:
         return {}
@@ -61,7 +61,7 @@ def git_context(harness: str, session_id: str, cwd: str, parent: str = "") -> di
     repo = parse_remote(git("remote", "get-url", "origin"))
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
     facts = {key: value for key, value in (("work.repo", repo), ("work.branch", branch)) if value}
-    ticket = "" if bot_folder(cwd) else record_ticket(harness, session_id, cwd, parent)
+    ticket = "" if bot_folder(cwd) else record_ticket(harness, session_id, cwd, subagent)
     if ticket is not None:
         facts["work.ticket"] = ticket
     return facts
@@ -73,13 +73,13 @@ def bot_folder(cwd: str) -> str:
     return cwd[len(bots) :].split("/")[0] if cwd.startswith(bots) else ""
 
 
-def record_ticket(harness: str, session_id: str, cwd: str, parent: str = "") -> Optional[str]:
+def record_ticket(harness: str, session_id: str, cwd: str, subagent: bool = False) -> Optional[str]:
     """The ticket of this session's work record, such as a bead ID.
 
     The record this session drove last comes before the checkout's own record: a session
-    keeps its starting folder when it moves to its next ticket. A subagent without a record
-    of its own works for its parent's. An empty string means the
-    ticket is unknown and must not be guessed; None means no record says anything.
+    keeps its starting folder when it moves to its next ticket. A subagent starts in that
+    folder too, so only a record of its own counts. An empty string means the ticket is
+    unknown and must not be guessed; None means no record says anything.
     """
     # Work records exist only on POSIX hosts. Absolute PATH entries keep a checkout's
     # own directory from supplying the executable.
@@ -96,15 +96,15 @@ def record_ticket(harness: str, session_id: str, cwd: str, parent: str = "") -> 
         return json.loads(subprocess.run(command, capture_output=True, text=True, timeout=1, check=True).stdout)
 
     try:
-        records = work("ls")
-        for session in filter(None, (session_id, parent)):
-            record = driven_record(records, f"{harness.removesuffix('-code')}:{session}")
-            if record:
-                return "" if record["tracker"] == "local" else str_or_empty(record["ticket"])
+        record = driven_record(work("ls"), f"{harness.removesuffix('-code')}:{session_id}")
+        if record:
+            return "" if record["tracker"] == "local" else str_or_empty(record["ticket"])
     except OSError:
         return None
     except (subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
         # The checkout's record may belong to this session's earlier ticket.
+        return ""
+    if subagent:
         return ""
     try:
         record = work("which", cwd)
@@ -179,7 +179,7 @@ def session_context(payload: dict) -> tuple:
     harness = ""
     session_id = ""
     cwd = ""
-    parent = ""
+    subagent = False
     for resource in payload.get("resourceSpans", []):
         for attr in resource.get("resource", {}).get("attributes", []):
             if attr.get("key") == "service.name":
@@ -189,9 +189,10 @@ def session_context(payload: dict) -> tuple:
                 attrs = {a["key"]: a.get("value", {}).get("stringValue", "") for a in span.get("attributes", [])}
                 session_id = session_id or attrs.get("session.id", "")
                 cwd = cwd or attrs.get("codex.cwd", "")
-                parent = parent or attrs.get("codex.parent_thread_id", "")
+                # "unknown" counts: that session may be a subagent.
+                subagent = subagent or "codex.subagent" in attrs
     cwd = _SESSION_CWDS.get((harness, session_id), cwd)
-    return harness, session_id, cwd, parent
+    return harness, session_id, cwd, subagent
 
 
 def work_attributes(harness: str, project: str, facts: dict, cwd: str = "") -> dict:
@@ -241,8 +242,8 @@ def work_attributes(harness: str, project: str, facts: dict, cwd: str = "") -> d
 
 
 def enrich_payload(payload: dict, project: str) -> dict:
-    harness, session_id, cwd, parent = session_context(payload)
-    context = work_attributes(harness, project, git_context(harness, session_id, cwd, parent), cwd)
+    harness, session_id, cwd, subagent = session_context(payload)
+    context = work_attributes(harness, project, git_context(harness, session_id, cwd, subagent), cwd)
     metadata_context = {k: v for k, v in context.items() if not k.startswith("gen_ai.")}
 
     def enrich(span: dict) -> dict:

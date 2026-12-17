@@ -11,7 +11,7 @@ from core.event_model import EventGraph, EventStatus, ModelCallEvent, ToolEvent,
 from core.measurements import trigger_measurements
 from tracing.codex.hooks.adapter import SCOPE_NAME, SERVICE_NAME
 from tracing.codex.hooks.pricing import RATE_DATE, RATE_SOURCE, api_pricing
-from tracing.codex.hooks.transcript import text
+from tracing.codex.hooks.transcript import subagent, text
 
 _MAX_CONTENT_CHARS = 64 * 1024
 TOKEN_ATTRS = (
@@ -180,6 +180,7 @@ def render_turn(thread_id: str, turn_id: str, turn: dict, identity) -> dict:
     trace_id = turn.get("trace_id") or stable_id("codex", thread_id, turn_id, size=32)
     project = env.project_name_for(SERVICE_NAME) or "codex"
     cwd = turn.get("cwd") or ""
+    helper = subagent(turn.get("session_meta") or {})
     llm_system, llm_provider = identity(turn.get("model"), turn.get("model_provider"))
     payloads = []
     for event in graph.events:
@@ -193,6 +194,9 @@ def render_turn(thread_id: str, turn_id: str, turn: dict, identity) -> dict:
         }
         attrs.update(trigger_measurements(turn.get("user_prompt")))
         attrs["agent.execution"] = "unknown" if turn.get("turn_attribution", {}).get("parent_turn_id") else "foreground"
+        # On every span: a repeated delivery carries only the changed ones.
+        if helper:
+            attrs["codex.subagent"] = helper
         if env.get_user_id(SERVICE_NAME):
             attrs["user.id"] = env.get_user_id(SERVICE_NAME)
         if cwd:

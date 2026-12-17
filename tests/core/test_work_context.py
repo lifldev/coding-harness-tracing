@@ -301,25 +301,22 @@ def test_codex_sessions_match_their_own_driver_id(store):
     assert record_ticket("codex", "me", "/synthetic/repo") == "lf-a"
 
 
-PARENT = "codex:parent"
-
-
+@pytest.mark.parametrize("mark", ["true", "unknown"])
 @pytest.mark.parametrize(
     "records, expected",
     [
-        # The parent moved on from the folder it started in, and its subagent with it.
-        ([record("lf-a", PARENT), record("lf-b", PARENT, LATER, worktree="/synthetic/other")], "lf-b"),
-        # A subagent that edits under its own ID has its own record.
-        ([record("lf-own", "codex:fixture-session"), record("lf-b", PARENT, LATER)], "lf-own"),
-        ([record("local-1", PARENT, tracker="local")], None),
-        ([], "lf-folder"),
+        # The folder may hold a Bead the session that started it has left.
+        ([record("lf-folder", "codex:parent"), record("lf-b", "codex:parent", LATER)], None),
+        ([], None),
+        ([record("lf-own", "codex:fixture-session")], "lf-own"),
     ],
 )
-def test_a_codex_subagent_takes_its_parent_s_bead(config, store, records, expected):
+def test_a_codex_subagent_names_only_a_bead_it_drives(config, store, mark, records, expected):
     store.ls = records
     data = payload()
-    spans_of(data)[0]["attributes"].append({"key": "codex.parent_thread_id", "value": {"stringValue": "parent"}})
+    spans_of(data)[0]["attributes"].append({"key": "codex.subagent", "value": {"stringValue": mark}})
     assert attrs_of(spans_of(wc.enrich_payload(data, "client"))[0]).get("work.ticket") == expected
+    assert store.calls == [LS]
 
 
 @pytest.mark.parametrize(

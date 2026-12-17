@@ -28,12 +28,12 @@ Every exported span carries known string attributes `work.client`, `work.repo`,
 `gen_ai.*` merge into OpenInference `metadata`. Ticket precedence is
 `HARNESS_TICKET`, `AUTOLOOP_TICKET_ID`, the work record this session drove last
 (`harness-core trk work ls`; kept for 30 days in `~/.arize/harness/state/work`, because
-closing a record clears its driver; a Codex subagent without its own record takes its
-parent's), the record of the checkout
+closing a record clears its driver), the record of the checkout
 (`harness-core trk work which`), then the first branch ticket (upper-cased). No
 ticket is sent when the records cannot be read, when the session drives work without a
-tracker ticket, or when its last record closed and it has not yet edited for an earlier
-one that is still open. Orca bots (`~/.orca/bots/<name>`) never take one from a record or branch.
+tracker ticket, when a Codex subagent (`codex.subagent`) drives no record of its own, or
+when its last record closed and it has not yet edited for an earlier one that is still
+open. Orca bots (`~/.orca/bots/<name>`) never take one from a record or branch.
 `HARNESS_PR` supplies the PR; `HARNESS_RUN_ID` precedes `HARNESS_TRACE_CONTEXT.runId`.
 `HARNESS_AGENT_ROLE` accepts coordinator, day-manager, firstmate, worker, reviewer, qa or
 interactive; otherwise the Day Manager and Firstmate bots are known by their folder,
