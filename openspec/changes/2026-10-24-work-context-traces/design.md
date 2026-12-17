@@ -36,7 +36,7 @@ Set on every span, omitted when unknown. String values only.
 | `work.client` | the routed project (`client`, `personal`, `sandbox`) |
 | `work.repo` | `owner/name` from the origin remote |
 | `work.branch` | current branch |
-| `work.ticket` | `HARNESS_TICKET`, else `AUTOLOOP_TICKET_ID`, else the open work record this session drives, else the checkout's record, else the first `[A-Za-z]{2,10}-\d+` in the branch, upper-cased |
+| `work.ticket` | `HARNESS_TICKET`, else `AUTOLOOP_TICKET_ID`, else the work record this session drove last (remembered after it closes), else the checkout's record, else the first `[A-Za-z]{2,10}-\d+` in the branch, upper-cased |
 | `work.pr` | `HARNESS_PR` |
 | `work.run_id` | `HARNESS_RUN_ID`, else `runId` from `HARNESS_TRACE_CONTEXT` |
 | `agent.harness` | `claude-code`, `codex`, `harness-qa` |

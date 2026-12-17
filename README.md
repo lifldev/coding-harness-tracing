@@ -26,8 +26,9 @@ Every exported span carries known string attributes `work.client`, `work.repo`,
 `work.branch`, `work.ticket`, `work.pr`, `work.run_id`, `agent.harness`, `agent.role`,
 `agent.host`, `gen_ai.agent.name` and `gen_ai.provider.name`. The same keys except
 `gen_ai.*` merge into OpenInference `metadata`. Ticket precedence is
-`HARNESS_TICKET`, `AUTOLOOP_TICKET_ID`, the open work record this session drives
-(`harness-core trk work ls`, newest first), the record of the checkout
+`HARNESS_TICKET`, `AUTOLOOP_TICKET_ID`, the work record this session drove last
+(`harness-core trk work ls`; kept for 30 days in `~/.arize/harness/state/work`, because
+closing a record clears its driver), the record of the checkout
 (`harness-core trk work which`), then the first branch ticket (upper-cased). When the
 records cannot be read, or this session drives work without a tracker ticket, no ticket
 is sent. Orca bots (`~/.orca/bots/<name>`) never take one from a record or branch.

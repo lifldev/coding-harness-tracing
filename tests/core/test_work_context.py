@@ -192,8 +192,9 @@ def record(ticket, session="", since="2026-01-01T00:00:00+00:00", **fields):
 
 
 @pytest.fixture
-def store(monkeypatch):
+def store(monkeypatch, tmp_path):
     """Answers for `trk work ls` and `trk work which`, and the commands that ran."""
+    monkeypatch.setattr("core.constants.STATE_BASE_DIR", tmp_path / "state")
     answers = SimpleNamespace(ls=[], which=record("lf-folder"), calls=[])
 
     def run(command, **kwargs):
@@ -229,18 +230,78 @@ LATER = "2026-02-02T00:00:00+00:00"
         ([record("lf-a", ME), record("lf-b", createdAt=LATER)], "lf-b"),
         ([record("lf-a", ME), record("lf-b", createdAt=LATER, worktree="/synthetic/other")], "lf-a"),
         ([record("lf-a", ME), record("launch-1", createdAt=LATER, orcaSupervisedCoordinator="claude:dm")], "lf-a"),
-        # Another session's work and closed work name nothing here.
+        # Finished work keeps its label until the session edits for another ticket.
+        ([record("lf-a", ME), record("lf-b", ME, LATER, status="merged", worktree="/synthetic/other")], "lf-b"),
+        ([record("lf-a", ME, status="merged"), record("lf-b", ME, LATER, status="merged")], "lf-b"),
+        ([record("lf-a", ME), record("lf-b", createdAt=LATER, status="abandoned")], "lf-a"),
+        # Another session's work names nothing here.
         ([record("lf-a", "claude:you", LATER), record("lf-c", "codex:me", LATER)], "lf-folder"),
-        ([record("lf-a", ME, status="merged"), record("lf-b", ME, status="abandoned")], "lf-folder"),
         ([], "lf-folder"),
         # A local record has no ticket, so the folder's older Bead and branch are not a guess to make.
         ([record("lf-a", ME), record("local-1", ME, LATER, tracker="local", worktree="/synthetic/other")], ""),
     ],
 )
-def test_the_session_s_own_open_record_names_the_ticket(store, records, expected):
+def test_the_session_s_own_record_names_the_ticket(store, records, expected):
     store.ls = records
     assert record_ticket("claude-code", "me", "/synthetic/repo") == expected
     assert store.calls == ([LS, WHICH] if expected == "lf-folder" else [LS])
+
+
+def closed(ticket):
+    return record(ticket, status="merged")
+
+
+@pytest.mark.parametrize(
+    "then, expected",
+    [
+        # Closing a record clears its driver, and the Bead before it must not come back.
+        ([record("lf-a", ME), closed("lf-b")], "lf-b"),
+        ([closed("lf-a"), closed("lf-b")], "lf-b"),
+        ([], "lf-b"),
+        # The same work under another ticket.
+        ([record("lf-b2", ME, LATER)], "lf-b2"),
+        # The session moves on: edits for the earlier Bead again, or attaches the next one.
+        ([record("lf-a", ME, "2026-03-03T00:00:00+00:00"), closed("lf-b")], "lf-a"),
+        ([closed("lf-b"), record("lf-c", createdAt="2026-03-03T00:00:00+00:00")], "lf-c"),
+    ],
+)
+def test_a_session_keeps_the_bead_it_drove_last_after_its_record_closes(store, then, expected):
+    store.ls = [record("lf-a", ME), record("lf-b", ME, LATER)]
+    assert record_ticket("claude-code", "me", "/synthetic/repo") == "lf-b"
+    store.ls = then
+    assert record_ticket("claude-code", "me", "/synthetic/repo") == expected
+    # Nobody else inherits it.
+    store.ls = []
+    assert record_ticket("claude-code", "you", "/synthetic/repo") == "lf-folder"
+    assert record_ticket("codex", "me", "/synthetic/repo") == "lf-folder"
+
+
+def test_a_session_never_keeps_a_bead_it_did_not_drive(store):
+    store.ls = [record("lf-a", ME), record("lf-b", createdAt=LATER)]
+    assert record_ticket("claude-code", "me", "/synthetic/repo") == "lf-b"
+    store.ls[1] = record("lf-b", "claude:you", LATER)
+    assert record_ticket("claude-code", "me", "/synthetic/repo") == "lf-a"
+
+
+@pytest.mark.parametrize("damage", ["not json", "[]", '{"driver": {"since": 7}}', None])
+def test_a_damaged_or_unwritable_memory_never_stops_the_label(store, tmp_path, damage):
+    store.ls = [record("lf-a", ME)]
+    if damage is None:
+        (tmp_path / "state").write_text("a file where the folder belongs")
+    else:
+        record_ticket("claude-code", "me", "/synthetic/repo")
+        (kept,) = (tmp_path / "state" / "work").iterdir()
+        kept.write_text(damage)
+    assert record_ticket("claude-code", "me", "/synthetic/repo") == "lf-a"
+
+
+def test_old_memories_are_removed(store, tmp_path):
+    store.ls = [record("lf-a", ME), record("lf-b", "claude:you")]
+    record_ticket("claude-code", "me", "/synthetic/repo")
+    (old,) = (tmp_path / "state" / "work").iterdir()
+    os.utime(old, (0, 0))
+    record_ticket("claude-code", "you", "/synthetic/repo")
+    assert not old.exists() and len(list((tmp_path / "state" / "work").iterdir())) == 1
 
 
 def test_codex_sessions_match_their_own_driver_id(store):

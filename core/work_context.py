@@ -1,14 +1,19 @@
 """Fail-soft session work context shared by the hook exporters."""
 
 import functools
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import time
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
+
+from core import constants
 
 _SESSION_CWDS: dict = {}
 
@@ -71,7 +76,7 @@ def bot_folder(cwd: str) -> str:
 def record_ticket(harness: str, session_id: str, cwd: str) -> Optional[str]:
     """The ticket of this session's work record, such as a bead ID.
 
-    The open record this session drives comes before the checkout's own record: a session
+    The record this session drove last comes before the checkout's own record: a session
     keeps its starting folder when it moves to its next ticket. An empty string means the
     ticket is unknown and must not be guessed; None means no record says anything.
     """
@@ -113,24 +118,64 @@ def str_or_empty(value) -> str:
 
 
 def driven_record(records: list, driver: str) -> Optional[dict]:
-    """The open record this driver edited for last, or a newer one waiting in its folder."""
+    """The record this driver edited for last, or a newer open one waiting in its folder."""
     if not isinstance(records, list):
         raise TypeError("work records must be a list")
-    live = [r for r in records if r["status"] not in ("merged", "abandoned")]
-    mine = [r for r in live if r["driver"] and r["driver"]["id"] == driver]
-    if not mine:
+    # Closing a record clears its driver. Without a memory of it, the session would take
+    # the ticket before it again.
+    seen = recall(driver)
+    mine = [r for r in records if r["driver"] and r["driver"]["id"] == driver]
+    last = max([*mine, *seen], key=lambda r: r["driver"]["since"], default=None)
+    if not last:
         return None
-    last = max(mine, key=lambda r: r["driver"]["since"])
+    if last not in seen:
+        remember(driver, last, seen)
     # A record gets its driver at the first edit, so the next ticket starts without one.
     waiting = [
         r
-        for r in live
+        for r in records
         if not r["driver"]
+        and r["status"] not in ("merged", "abandoned")
         and not r.get("orcaSupervisedCoordinator")
         and r["worktree"] == last["worktree"]
         and r["createdAt"] > last["driver"]["since"]
     ]
     return max(waiting, key=lambda r: r["createdAt"], default=last)
+
+
+MEMORY_SECONDS = 30 * 24 * 3600
+
+
+def memory_file(driver: str) -> Path:
+    return constants.STATE_BASE_DIR / "work" / f"{hashlib.sha256(driver.encode()).hexdigest()}.json"
+
+
+def recall(driver: str) -> list:
+    """The record this driver was last seen on, as a list of none or one."""
+    try:
+        seen = json.loads(memory_file(driver).read_text())
+        fields = [seen["tracker"], seen["ticket"], seen["worktree"], seen["driver"]["since"]]
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
+    return [seen] if all(isinstance(f, str) for f in fields) else []
+
+
+def remember(driver: str, record: dict, seen: list) -> None:
+    kept = {k: record[k] for k in ("tracker", "ticket", "worktree")}
+    kept["driver"] = {"since": record["driver"]["since"]}
+    if kept in seen:
+        return
+    path = memory_file(driver)
+    temporary = path.with_suffix(f".{os.getpid()}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(kept))
+        temporary.replace(path)
+        for old in path.parent.iterdir():
+            if old.stat().st_mtime < time.time() - MEMORY_SECONDS:
+                old.unlink()
+    except OSError:
+        pass
 
 
 def session_context(payload: dict) -> tuple:
