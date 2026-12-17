@@ -255,8 +255,10 @@ def closed(ticket):
     "then, expected",
     [
         # Closing a record clears its driver, and the Bead before it must not come back.
-        ([record("lf-a", ME), closed("lf-b")], "lf-b"),
         ([closed("lf-a"), closed("lf-b")], "lf-b"),
+        ([record("lf-a", ME, status="merged"), closed("lf-b")], "lf-b"),
+        # It may be back on an earlier Bead that is still open, so neither is a guess to make.
+        ([record("lf-a", ME), closed("lf-b")], ""),
         ([], "lf-b"),
         # The same work under another ticket.
         ([record("lf-b2", ME, LATER)], "lf-b2"),

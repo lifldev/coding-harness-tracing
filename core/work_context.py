@@ -140,7 +140,13 @@ def driven_record(records: list, driver: str) -> Optional[dict]:
         and r["worktree"] == last["worktree"]
         and r["createdAt"] > last["driver"]["since"]
     ]
-    return max(waiting, key=lambda r: r["createdAt"], default=last)
+    if waiting:
+        return max(waiting, key=lambda r: r["createdAt"])
+    if last not in mine and any(r["status"] not in ("merged", "abandoned") for r in mine):
+        # Its last record closed while an earlier one is open: until the next edit renews
+        # `since`, the session may be on either.
+        return {**last, "ticket": ""}
+    return last
 
 
 MEMORY_SECONDS = 30 * 24 * 3600
