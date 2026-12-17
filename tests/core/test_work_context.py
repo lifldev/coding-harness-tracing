@@ -23,10 +23,11 @@ def isolate_work_context(monkeypatch):
         "HARNESS_RUN_ID",
         "HARNESS_TRACE_CONTEXT",
         "HARNESS_AGENT_ROLE",
+        "ORCA_TERMINAL_HANDLE",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(wc, "_SESSION_CWDS", {})
-    monkeypatch.setattr(wc, "record_ticket", lambda cwd: "")
+    monkeypatch.setattr(wc, "record_ticket", lambda *args: None)
     monkeypatch.setattr(wc.socket, "gethostname", lambda: "test-host.example.org")
     wc.git_context.cache_clear()
     yield
@@ -174,64 +175,165 @@ def test_work_record_ticket_precedes_branch(monkeypatch, environment, expected):
     assert wc.work_attributes("codex", "personal", facts)["work.ticket"] == expected
 
 
+LS = ["/abs/harness-core", "trk", "work", "ls", "--json"]
+WHICH = ["/abs/harness-core", "trk", "work", "which", "/synthetic/repo", "--json"]
+
+
+def record(ticket, session="", since="2026-01-01T00:00:00+00:00", **fields):
+    return {
+        "tracker": "beads",
+        "ticket": ticket,
+        "worktree": "/synthetic/repo",
+        "status": "open",
+        "createdAt": "2026-01-01T00:00:00+00:00",
+        "driver": {"kind": "chat", "id": session, "since": since} if session else None,
+        **fields,
+    }
+
+
+@pytest.fixture
+def store(monkeypatch):
+    """Answers for `trk work ls` and `trk work which`, and the commands that ran."""
+    answers = SimpleNamespace(ls=[], which=record("lf-folder"), calls=[])
+
+    def run(command, **kwargs):
+        if command[0] == "git":
+            remote = command[3] == "remote"
+            return SimpleNamespace(stdout="git@github.com:ExampleClient/app.git\n" if remote else "feature/ab-894\n")
+        answers.calls.append(command)
+        assert kwargs == {"capture_output": True, "text": True, "timeout": 1, "check": True}
+        outcome = answers.ls if command == LS else answers.which
+        if isinstance(outcome, Exception):
+            raise outcome
+        return SimpleNamespace(stdout=outcome if isinstance(outcome, str) else json.dumps(outcome))
+
+    monkeypatch.setattr(wc.subprocess, "run", run)
+    monkeypatch.setattr(wc, "record_ticket", record_ticket)
+    monkeypatch.setenv("PATH", os.pathsep.join(["relative", "/abs"]))
+    monkeypatch.setattr(wc.shutil, "which", lambda name, path: "/abs/" + name if path == "/abs" else None)
+    return answers
+
+
+ME = "claude:me"
+LATER = "2026-02-02T00:00:00+00:00"
+
+
+@pytest.mark.parametrize(
+    "records, expected",
+    [
+        ([record("lf-a.1", ME)], "lf-a.1"),
+        # The next Bead, in the same folder or another, whatever order the store lists them in.
+        ([record("lf-b", ME, LATER), record("lf-a", ME)], "lf-b"),
+        ([record("lf-a", ME), record("lf-b", ME, LATER, worktree="/synthetic/other")], "lf-b"),
+        # Attached after this session's last edit; nobody has edited for it yet.
+        ([record("lf-a", ME), record("lf-b", createdAt=LATER)], "lf-b"),
+        ([record("lf-a", ME), record("lf-b", createdAt=LATER, worktree="/synthetic/other")], "lf-a"),
+        ([record("lf-a", ME), record("launch-1", createdAt=LATER, orcaSupervisedCoordinator="claude:dm")], "lf-a"),
+        # Another session's work and closed work name nothing here.
+        ([record("lf-a", "claude:you", LATER), record("lf-c", "codex:me", LATER)], "lf-folder"),
+        ([record("lf-a", ME, status="merged"), record("lf-b", ME, status="abandoned")], "lf-folder"),
+        ([], "lf-folder"),
+        # A local record has no ticket, so the folder's older Bead and branch are not a guess to make.
+        ([record("lf-a", ME), record("local-1", ME, LATER, tracker="local", worktree="/synthetic/other")], ""),
+    ],
+)
+def test_the_session_s_own_open_record_names_the_ticket(store, records, expected):
+    store.ls = records
+    assert record_ticket("claude-code", "me", "/synthetic/repo") == expected
+    assert store.calls == ([LS, WHICH] if expected == "lf-folder" else [LS])
+
+
+def test_codex_sessions_match_their_own_driver_id(store):
+    store.ls = [record("lf-a", "codex:me"), record("lf-b", ME, LATER)]
+    assert record_ticket("codex", "me", "/synthetic/repo") == "lf-a"
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "not json",
+        {},
+        [1, {"driver": 7}, {"driver": {"id": ME}, "status": "open"}],
+        [record(["lf-a"], ME)],
+        [record("lf-a", ME), record("lf-b", ME, since=3)],
+        subprocess.CalledProcessError(1, "harness-core"),
+        subprocess.TimeoutExpired("harness-core", 1),
+    ],
+)
+def test_an_unreadable_store_gives_no_label_and_still_exports(config, store, outcome):
+    store.ls = outcome
+    data = payload("claude-code", cwd="")
+    wc.register_session_cwd("claude-code", "fixture-session", "/synthetic/repo")
+    if isinstance(outcome, list):
+        outcome[:] = json.loads(json.dumps(outcome).replace(ME, "claude:fixture-session"))
+    attrs = attrs_of(spans_of(wc.enrich_payload(data, "client"))[0])
+    assert attrs["work.repo"] == "ExampleClient/app"
+    assert "work.ticket" not in attrs
+    assert store.calls == [LS]
+
+
 @pytest.mark.parametrize(
     "outcome, expected",
     [
-        (SimpleNamespace(stdout=json.dumps({"tracker": "beads", "ticket": "lf-ecgb"})), "lf-ecgb"),
-        (SimpleNamespace(stdout=json.dumps({"tracker": "github", "ticket": "o/r#7"})), "o/r#7"),
-        (SimpleNamespace(stdout=json.dumps({"tracker": "local", "ticket": "local-0a1b2c3d"})), ""),
-        (SimpleNamespace(stdout="not json"), ""),
-        (SimpleNamespace(stdout="[]"), ""),
-        (subprocess.CalledProcessError(1, "harness-core"), ""),
-        (subprocess.TimeoutExpired("harness-core", 1), ""),
-        (OSError("missing"), ""),
+        (record("o/r#7", tracker="github"), "o/r#7"),
+        (record("local-0a1b2c3d", tracker="local"), None),
+        ("not json", None),
+        ([], None),
+        (subprocess.CalledProcessError(1, "harness-core"), None),
+        (subprocess.TimeoutExpired("harness-core", 1), None),
     ],
 )
-def test_record_ticket_reads_the_checkout_work_record(monkeypatch, outcome, expected):
-    calls = []
+def test_the_folder_record_is_the_fallback(store, outcome, expected):
+    store.which = outcome
+    assert record_ticket("claude-code", "me", "/synthetic/repo") == expected
 
-    def run(command, **kwargs):
-        calls.append(command)
-        assert kwargs == {"capture_output": True, "text": True, "timeout": 1, "check": True}
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
 
-    monkeypatch.setattr(wc.subprocess, "run", run)
-    monkeypatch.setenv("PATH", os.pathsep.join(["relative", "/abs"]))
-    monkeypatch.setattr(wc.shutil, "which", lambda name, path: "/abs/" + name if path == "/abs" else None)
-    assert record_ticket("/synthetic/repo") == expected
-    assert calls == [["/abs/harness-core", "trk", "work", "which", "/synthetic/repo", "--json"]]
+def test_a_host_without_the_harness_falls_back_to_the_branch(config, store):
+    store.ls = store.which = OSError("missing")
+    assert attrs_of(spans_of(wc.enrich_payload(payload(), "client"))[0])["work.ticket"] == "AB-894"
 
 
 def test_record_ticket_never_runs_a_relative_fallback(monkeypatch):
     monkeypatch.setenv("HOME", ".")
     monkeypatch.setenv("PATH", "/nonexistent")
     monkeypatch.setattr(wc.subprocess, "run", lambda *a, **kw: pytest.fail(f"ran {a[0][0]}"))
-    assert record_ticket("/synthetic/repo") == ""
+    assert record_ticket("codex", "me", "/synthetic/repo") is None
 
 
 def test_record_ticket_is_skipped_on_windows(monkeypatch):
     monkeypatch.setattr(wc.os, "name", "nt")
     monkeypatch.setattr(wc.subprocess, "run", lambda *a, **kw: pytest.fail("no lookup on Windows"))
-    assert record_ticket("C:\\repo") == ""
+    assert record_ticket("codex", "me", "C:\\repo") is None
 
 
-def test_recorded_bead_reaches_exported_spans(config, monkeypatch):
-    def run(command, **kwargs):
-        if command[0] == "git":
-            return SimpleNamespace(
-                stdout="git@github.com:ExampleClient/app.git\n" if command[3] == "remote" else "main\n"
-            )
-        assert command[1:] == ["trk", "work", "which", "/synthetic/repo", "--json"]
-        return SimpleNamespace(stdout=json.dumps({"tracker": "beads", "ticket": "lf-ecgb"}))
+def test_the_driven_bead_reaches_exported_spans(config, store):
+    store.ls = [record("lf-kq30g.8", "codex:fixture-session")]
+    attrs = attrs_of(spans_of(wc.enrich_payload(payload(), "client"))[0])
+    assert attrs["work.ticket"] == "lf-kq30g.8"
+    assert json.loads(attrs["metadata"])["work.ticket"] == "lf-kq30g.8"
 
-    monkeypatch.setattr(wc.subprocess, "run", run)
-    monkeypatch.setattr(wc, "record_ticket", record_ticket)
-    span = spans_of(wc.enrich_payload(payload(), "client"))[0]
-    attrs = attrs_of(span)
-    assert attrs["work.ticket"] == "lf-ecgb"
-    assert json.loads(attrs["metadata"])["work.ticket"] == "lf-ecgb"
+
+@pytest.mark.parametrize(
+    "folder, environment, expected",
+    [
+        ("day-manager", {}, "day-manager"),
+        ("firstmate", {}, "firstmate"),
+        ("va-firstmate", {}, "firstmate"),
+        ("va-firstmate/notes", {}, "firstmate"),
+        ("voxaero-watch", {}, "interactive"),
+        ("day-manager", {"HARNESS_AGENT_ROLE": "reviewer"}, "reviewer"),
+    ],
+)
+def test_bots_carry_their_role_and_no_ticket(config, store, monkeypatch, tmp_path, folder, environment, expected):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for k, v in environment.items():
+        monkeypatch.setenv(k, v)
+    store.ls = [record("lf-a", "codex:fixture-session")]
+    data = payload(cwd=f"{tmp_path}/.orca/bots/{folder}")
+    attrs = attrs_of(spans_of(wc.enrich_payload(data, "client"))[0])
+    assert attrs["agent.role"] == expected
+    assert "work.ticket" not in attrs
+    assert store.calls == []
 
 
 @pytest.mark.parametrize(
@@ -241,9 +343,12 @@ def test_recorded_bead_reaches_exported_spans(config, monkeypatch):
         ({"HARNESS_AGENT_ROLE": "invalid"}, "interactive"),
         ({"AUTOLOOP_TICKET_ID": "AB-1"}, "worker"),
         ({"HARNESS_TRACE_CONTEXT": "malformed"}, "worker"),
+        ({"ORCA_TERMINAL_HANDLE": "structworker_1"}, "worker"),
+        ({"ORCA_TERMINAL_HANDLE": "structworker_1", "HARNESS_AGENT_ROLE": "reviewer"}, "reviewer"),
+        ({"ORCA_TERMINAL_HANDLE": "term_1"}, "interactive"),
         *[
             ({"HARNESS_AGENT_ROLE": r, "AUTOLOOP_TICKET_ID": "AB-1"}, r)
-            for r in ("coordinator", "worker", "reviewer", "qa", "interactive")
+            for r in ("coordinator", "day-manager", "firstmate", "worker", "reviewer", "qa", "interactive")
         ],
     ],
 )

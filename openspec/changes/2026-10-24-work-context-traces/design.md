@@ -36,11 +36,11 @@ Set on every span, omitted when unknown. String values only.
 | `work.client` | the routed project (`client`, `personal`, `sandbox`) |
 | `work.repo` | `owner/name` from the origin remote |
 | `work.branch` | current branch |
-| `work.ticket` | `HARNESS_TICKET`, else `AUTOLOOP_TICKET_ID`, else the first `[A-Za-z]{2,10}-\d+` in the branch, upper-cased |
+| `work.ticket` | `HARNESS_TICKET`, else `AUTOLOOP_TICKET_ID`, else the open work record this session drives, else the checkout's record, else the first `[A-Za-z]{2,10}-\d+` in the branch, upper-cased |
 | `work.pr` | `HARNESS_PR` |
 | `work.run_id` | `HARNESS_RUN_ID`, else `runId` from `HARNESS_TRACE_CONTEXT` |
 | `agent.harness` | `claude-code`, `codex`, `harness-qa` |
-| `agent.role` | `HARNESS_AGENT_ROLE` if one of `coordinator`, `worker`, `reviewer`, `qa`, `interactive`; else `worker` when `AUTOLOOP_TICKET_ID` or `HARNESS_TRACE_CONTEXT` is set; else `interactive` |
+| `agent.role` | `HARNESS_AGENT_ROLE` if one of `coordinator`, `day-manager`, `firstmate`, `worker`, `reviewer`, `qa`, `interactive`; else `day-manager` or `firstmate` by the bot's folder; else `worker` when `AUTOLOOP_TICKET_ID` or `HARNESS_TRACE_CONTEXT` is set or Orca dispatched the session; else `interactive` |
 | `agent.host` | short hostname |
 | `gen_ai.agent.name` | same as `agent.harness` |
 | `gen_ai.provider.name` | `anthropic` or `openai` |

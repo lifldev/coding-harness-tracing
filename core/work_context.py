@@ -7,6 +7,7 @@ import re
 import shutil
 import socket
 import subprocess
+from typing import Optional
 from urllib.parse import urlsplit
 
 _SESSION_CWDS: dict = {}
@@ -54,34 +55,82 @@ def git_context(harness: str, session_id: str, cwd: str) -> dict:
 
     repo = parse_remote(git("remote", "get-url", "origin"))
     branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
-    ticket = record_ticket(cwd)
-    facts = (("work.repo", repo), ("work.branch", branch), ("work.ticket", ticket))
-    return {key: value for key, value in facts if value}
+    facts = {key: value for key, value in (("work.repo", repo), ("work.branch", branch)) if value}
+    ticket = "" if bot_folder(cwd) else record_ticket(harness, session_id, cwd)
+    if ticket is not None:
+        facts["work.ticket"] = ticket
+    return facts
 
 
-def record_ticket(cwd: str) -> str:
-    """The ticket `trk attach`/`trk begin` bound to this checkout, such as a bead ID."""
+def bot_folder(cwd: str) -> str:
+    """The name of the Orca bot that runs in this folder, if one does."""
+    bots = os.path.join(os.path.expanduser("~"), ".orca", "bots", "")
+    return cwd[len(bots) :].split("/")[0] if cwd.startswith(bots) else ""
+
+
+def record_ticket(harness: str, session_id: str, cwd: str) -> Optional[str]:
+    """The ticket of this session's work record, such as a bead ID.
+
+    The open record this session drives comes before the checkout's own record: a session
+    keeps its starting folder when it moves to its next ticket. An empty string means the
+    ticket is unknown and must not be guessed; None means no record says anything.
+    """
     # Work records exist only on POSIX hosts. Absolute PATH entries keep a checkout's
     # own directory from supplying the executable.
     if os.name == "nt":
-        return ""
+        return None
     path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
     fallback = os.path.expanduser("~/.local/bin/harness-core")
     exe = shutil.which("harness-core", path=path) or (fallback if os.path.isabs(fallback) else "")
     if not exe:
+        return None
+
+    def work(*args: str):
+        command = [exe, "trk", "work", *args, "--json"]
+        return json.loads(subprocess.run(command, capture_output=True, text=True, timeout=1, check=True).stdout)
+
+    try:
+        record = driven_record(work("ls"), f"{harness.removesuffix('-code')}:{session_id}")
+        if record:
+            return "" if record["tracker"] == "local" else str_or_empty(record["ticket"])
+    except OSError:
+        return None
+    except (subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError):
+        # The checkout's record may belong to this session's earlier ticket.
         return ""
     try:
-        result = subprocess.run(
-            [exe, "trk", "work", "which", cwd, "--json"], capture_output=True, text=True, timeout=1, check=True
-        )
-        record = json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
-        return ""
+        record = work("which", cwd)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
     # Local records carry a synthetic per-branch ID, not a tracker ticket.
     if not isinstance(record, dict) or record.get("tracker") == "local":
-        return ""
-    ticket = record.get("ticket")
-    return ticket if isinstance(ticket, str) else ""
+        return None
+    return str_or_empty(record.get("ticket")) or None
+
+
+def str_or_empty(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def driven_record(records: list, driver: str) -> Optional[dict]:
+    """The open record this driver edited for last, or a newer one waiting in its folder."""
+    if not isinstance(records, list):
+        raise TypeError("work records must be a list")
+    live = [r for r in records if r["status"] not in ("merged", "abandoned")]
+    mine = [r for r in live if r["driver"] and r["driver"]["id"] == driver]
+    if not mine:
+        return None
+    last = max(mine, key=lambda r: r["driver"]["since"])
+    # A record gets its driver at the first edit, so the next ticket starts without one.
+    waiting = [
+        r
+        for r in live
+        if not r["driver"]
+        and not r.get("orcaSupervisedCoordinator")
+        and r["worktree"] == last["worktree"]
+        and r["createdAt"] > last["driver"]["since"]
+    ]
+    return max(waiting, key=lambda r: r["createdAt"], default=last)
 
 
 def session_context(payload: dict) -> tuple:
@@ -101,7 +150,7 @@ def session_context(payload: dict) -> tuple:
     return harness, session_id, cwd
 
 
-def work_attributes(harness: str, project: str, facts: dict) -> dict:
+def work_attributes(harness: str, project: str, facts: dict, cwd: str = "") -> dict:
     attrs = {**facts, "work.client": project, "agent.harness": harness}
     trace_context = os.environ.get("HARNESS_TRACE_CONTEXT", "")
     try:
@@ -110,12 +159,25 @@ def work_attributes(harness: str, project: str, facts: dict) -> dict:
     except (ValueError, TypeError):
         run_id = ""
     ticket = os.environ.get("HARNESS_TICKET") or os.environ.get("AUTOLOOP_TICKET_ID") or facts.get("work.ticket", "")
-    if not ticket:
+    if not ticket and "work.ticket" not in facts:
         match = re.search(r"[A-Za-z]{2,10}-\d+", facts.get("work.branch", ""))
         ticket = match.group().upper() if match else ""
     role = os.environ.get("HARNESS_AGENT_ROLE", "")
-    if role not in {"coordinator", "worker", "reviewer", "qa", "interactive"}:
-        role = "worker" if os.environ.get("AUTOLOOP_TICKET_ID") or trace_context else "interactive"
+    if role not in {"coordinator", "day-manager", "firstmate", "worker", "reviewer", "qa", "interactive"}:
+        bot = bot_folder(cwd)
+        if bot == "day-manager":
+            role = bot
+        elif bot.split("-")[-1] == "firstmate":
+            role = "firstmate"
+        elif (
+            os.environ.get("AUTOLOOP_TICKET_ID")
+            or trace_context
+            # Orca passes no environment to a dispatched worker; only its terminal's name tells.
+            or os.environ.get("ORCA_TERMINAL_HANDLE", "").startswith("structworker_")
+        ):
+            role = "worker"
+        else:
+            role = "interactive"
     try:
         host = socket.gethostname().split(".")[0]
     except OSError:
@@ -136,7 +198,7 @@ def work_attributes(harness: str, project: str, facts: dict) -> dict:
 
 def enrich_payload(payload: dict, project: str) -> dict:
     harness, session_id, cwd = session_context(payload)
-    context = work_attributes(harness, project, git_context(harness, session_id, cwd))
+    context = work_attributes(harness, project, git_context(harness, session_id, cwd), cwd)
     metadata_context = {k: v for k, v in context.items() if not k.startswith("gen_ai.")}
 
     def enrich(span: dict) -> dict:
